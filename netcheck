@@ -1,0 +1,273 @@
+#!/bin/bash
+# netcheck: see what is on your network and what changed on this Mac.
+# Run "./netcheck help". Do not use sudo; it asks for a password only when needed.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib.sh"
+DATA="${NETCHECK_DATA:-$HERE/data}"
+umask 077
+TMP=$(mktemp -d) || exit 2
+trap 'rm -rf "$TMP"' EXIT
+
+SERVICES="org.cups.cupsd org.cups.cupsd.notifier com.apple.smbd com.apple.netbiosd"
+SCAN_PORTS="21,22,23,53,80,139,443,445,548,554,631,1883,1935,3389,5000,5001,5060,5900,7000,8000,8008,8009,8080,8443,9100,11434,32400,62078"
+ANCHOR="com.apple/netcheck"
+
+usage() { cat <<'EOF'
+Everyday
+  ./netcheck check          Settings and changes since your baseline (about 10 seconds)
+  ./netcheck baseline       Save the current state as "known good"
+
+Look closer (read-only)
+  ./netcheck devices        Devices on your network, marking new ones
+  ./netcheck scan           Open ports on those devices
+  ./netcheck services       Bonjour services being advertised
+  ./netcheck ports          Programs on this Mac accepting connections
+  ./netcheck startup        Third-party programs that start by themselves
+  ./netcheck audio          Programs using the microphone or speakers
+  ./netcheck capture [sec]  Summarise this Mac's own traffic (default 30, max 300)
+
+Change settings (asks for your password; each one can be undone)
+  ./netcheck bonjour status|block|unblock
+  ./netcheck sharing status|disable|enable     Printing and Windows file sharing
+
+"check" exits 0 if all is well, 1 if something needs a look, 2 on an error.
+EOF
+}
+
+# ---- network -----------------------------------------------------------------
+
+list_devices() {   # "ip<TAB>mac<TAB>vendor"
+    local range first last i
+    is_private "$MY_IP" || die "$MY_IP is not a private address, so this may not be your own network."
+    range=$(host_range "$MY_IP" "$MASK") || die "this network's size is not supported (mask $MASK)."
+    read -r first last <<<"$range"
+    for (( i = first; i <= last; i++ )); do
+        ping -c 1 -t 1 -q "$(int_to_ip "$i")" >/dev/null 2>&1 &
+        (( (i - first) % 128 == 127 )) && wait
+    done
+    wait
+    arp -an | parse_arp "$IFACE" | sort -t. -k4,4n | add_vendor
+}
+
+cmd_devices() {
+    net_info
+    local known="$DATA/known_devices" new=0 mark ip mac vendor
+    printf '%-6s %-16s %-18s %s\n' "" ADDRESS "HARDWARE ID" MAKER
+    printf '%-6s %-16s %-18s %s\n' "" "$MY_IP" "-" "This Mac"
+    while IFS=$'\t' read -r ip mac vendor; do
+        mark=""
+        if [ -f "$known" ] && ! grep -q "$mac" "$known"; then mark=NEW; new=$((new + 1)); fi
+        [ "$ip" = "$GATEWAY" ] && vendor="$vendor  <- your router"
+        printf '%-6s %-16s %-18s %s\n' "$mark" "$ip" "$mac" "$vendor"
+    done < <(list_devices)
+    [ -f "$known" ] || { echo; echo "No baseline yet: run ./netcheck baseline to mark new devices in future."; return 0; }
+    echo; echo "$new new since the baseline. Sleeping devices may be missing, and phones can change their ID."
+}
+
+gateway_mac() { arp -n "$GATEWAY" 2>/dev/null | awk '{print $4}' | { read -r m; norm_mac "${m:-}"; }; }
+
+cmd_scan() {
+    need nmap "Install it with: brew install nmap"
+    net_info
+    local ips answer raw
+    ips=$(list_devices | cut -f1)
+    [ -n "$ips" ] || { echo "No other devices answered."; return 0; }
+    if ! grep -qxF "$(gateway_mac)" "$DATA/known_networks" 2>/dev/null; then
+        [ -t 0 ] || die "this network is not in your baseline; run it in a terminal to confirm."
+        read -r -p "Not in your baseline. Is this your own network, or do you have permission to scan it? (y/n) " answer
+        [ "$answer" = y ] || { echo "Not scanned."; return 0; }
+    fi
+    echo "Checking $(wc -w <<<"$ips" | tr -d ' ') devices (usually under a minute)..."
+    # shellcheck disable=SC2086
+    raw=$(nmap -sT -sV --version-light -Pn -n --open -T4 --host-timeout 50s -p "$SCAN_PORTS" $ips 2>&1) || { echo "$raw" >&2; die "nmap failed."; }
+    printf '\n%-16s %-6s %s\n' ADDRESS PORT SERVICE
+    parse_nmap <<<"$raw" | while IFS=$'\t' read -r a p s; do printf '%-16s %-6s %s\n' "$a" "$p" "$s"; done
+    grep -i "due to host timeout" <<<"$raw" | sed 's/^/Incomplete: /'
+    echo; echo "Open ports are normal on routers, TVs, speakers and printers. They show a feature is on, not that it is misused."
+}
+
+cmd_services() {
+    local dir="$TMP" t
+    for t in _airplay._tcp _raop._tcp _googlecast._tcp _spotify-connect._tcp _sonos._tcp _http._tcp _ipp._tcp _printer._tcp _ssh._tcp _smb._tcp _rfb._tcp _hap._tcp; do
+        timeout 4 dns-sd -B "$t" local >"$dir/$t" 2>/dev/null &
+    done
+    wait
+    if cat "$dir"/* | parse_browse | sed 's/\._tcp\.//; s/^_//' | grep .; then :
+    else echo "Nothing found. Bonjour may be blocked: try ./netcheck bonjour status"; fi
+}
+
+cmd_capture() {
+    local secs="${1:-30}" dir sudo=""
+    [[ "$secs" =~ ^[0-9]+$ ]] && [ "$secs" -ge 1 ] && [ "$secs" -le 300 ] || die "seconds must be 1 to 300."
+    need tshark "Install it with: brew install wireshark"
+    net_info
+    [ -r /dev/bpf0 ] || sudo=sudo
+    dir="$TMP"
+    echo "Recording this Mac's traffic on $IFACE for $secs seconds..."
+    $sudo timeout -s INT "$secs" tcpdump -p -i "$IFACE" -s 512 -U -w - >"$dir/c.pcap" 2>"$dir/err"
+    tshark -r "$dir/c.pcap" -T fields -E separator=/t -e _ws.col.Protocol -e ip.src -e ip.dst -e ipv6.src -e ipv6.dst \
+        -e frame.len -e dns.qry.name -e dns.a -e dns.aaaa >"$dir/t" 2>/dev/null
+    [ -s "$dir/t" ] || { tail -2 "$dir/err" >&2; die "nothing was captured."; }
+    echo "$(wc -l <"$dir/t" | tr -d ' ') packets. The recording is deleted afterwards."
+    echo; echo "Protocols:"; cut -f1 "$dir/t" | sort | uniq -c | sort -rn | head -8
+    echo; echo "Busiest internet addresses (names appear if looked up while recording):"
+    awk -F'\t' -v mine_all="$(ifconfig "$IFACE" | awk '/inet6? / {sub(/%.*/, "", $2); printf "%s ", $2}')" '
+        function pub(a) { return a != "" && a !~ /^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|22[4-9]\.|23[0-9]\.|255\.|fe80|f[cd]|ff|::1)/ }
+        BEGIN { n = split(mine_all, m, " "); for (i = 1; i <= n; i++) own[m[i]] = 1 }
+        { if ($7 != "") { n = split($8 "," $9, r, ","); for (i = 1; i <= n; i++) if (r[i] != "") name[r[i]] = $7 }
+          s = ($2 != "" ? $2 : $4); d = ($3 != "" ? $3 : $5); sub(/,.*/, "", s); sub(/,.*/, "", d)
+          if (pub(d) && !(d in own)) b[d] += $6
+          if (pub(s) && !(s in own)) b[s] += $6 }
+        END { for (a in b) printf "%8d KB  %-40s %s\n", b[a] / 1024, a, name[a] }' "$dir/t" | sort -rn | head -10
+    echo; echo "Names looked up:"; cut -f7 "$dir/t" | grep . | sort -u | head -25
+}
+
+# ---- this Mac ----------------------------------------------------------------
+
+list_ports() {   # "program<TAB>address<TAB>signer"
+    local pid addr path name seen
+    lsof -nP -iTCP -sTCP:LISTEN -Fpn 2>/dev/null | awk '/^p/ {p = substr($0, 2)} /^n/ {print p, substr($0, 2)}' | sort -u |
+    while read -r pid addr; do
+        path=$(ps -p "$pid" -o comm=); [ -n "$path" ] || continue
+        [ -e "$path" ] || path=$(lsof -a -p "$pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+        # Some tools are stored as .../claude/versions/2.1.358; show "claude"
+        name=$(sed -E 's#/versions/[^/]+$##; s#.*/##' <<<"$path")
+        printf '%s\t%s\t%s\n' "$name" "$addr" "$(signer "$path")"
+    done
+    # Ports held by other users' processes: lsof hides these without admin rights
+    seen=$(lsof -nP -iTCP -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n.*://p' | sort -u)
+    netstat -an -p tcp | awk '$NF == "LISTEN" {n = split($4, a, "."); print a[n]}' | sort -u |
+    while read -r addr; do grep -qx "$addr" <<<"$seen" || printf 'system process\t*:%s\t(sudo lsof -nP -iTCP:%s shows it)\n' "$addr" "$addr"; done
+}
+cmd_ports() {
+    list_ports | while IFS=$'\t' read -r n a s; do printf '%-22s %-24s %s\n' "$n" "$a" "$s"; done
+    echo; echo "127.0.0.1 and [::1] can only be reached from this Mac. * means other devices could, unless the firewall blocks them."
+}
+
+list_startup() {   # "file<TAB>program<TAB>signer"
+    local f prog who
+    for f in "$HOME"/Library/LaunchAgents/*.plist /Library/LaunchAgents/*.plist /Library/LaunchDaemons/*.plist; do
+        [ -e "$f" ] || continue
+        prog=$(launch_program "$f")
+        case "$prog" in /*) who=$(signer "$prog") ;; *) who="-" ;; esac
+        printf '%s\t%s\t%s\n' "$f" "$prog" "$who"
+    done
+}
+cmd_startup() {
+    list_startup | while IFS=$'\t' read -r f p s; do printf '%s\n    runs   %s\n    signed %s\n' "$f" "$p" "$s"; done
+    echo; echo "Also review System Settings > General > Login Items & Extensions."
+}
+
+cmd_audio() {
+    local out; out=$(pmset -g assertions | parse_audio)
+    [ -n "$out" ] || { echo "No program is using the microphone or speakers right now."; return 0; }
+    while IFS=$'\t' read -r pid dir; do printf '%-20s %-7s %s\n' "$dir" "$pid" "$(ps -p "$pid" -o comm=)"; done <<<"$out"
+}
+
+# Everything worth noticing if it changes, one item per line
+state() {
+    local d="$TMP/state.d"; mkdir -p "$d"
+    { dscl . -read /Groups/admin GroupMembership | tr ' ' '\n' | sed 1d | sed 's/^/admin user: /'
+      dscl . -list /Users UniqueID | awk '$2 >= 500 {print "account: " $1}'; } >"$d/1" &
+    list_startup | awk -F'\t' '{print "startup item: " $1 " -> " $2 " [" $3 "]"}' >"$d/2" &
+    # High port numbers change at every restart, so only their owner is recorded
+    list_ports | awk -F'\t' '{ port = $2; sub(/.*:/, "", port); local_only = ($2 ~ /^(127\.|\[::1\])/)
+        if (port + 0 >= 49152) { if (local_only) next; port = "high port"; if ($1 == "system process") $3 = "" }
+        print "listening: " $1 " [" $3 "] " (local_only ? "this Mac only" : "network") " " port }' >"$d/3" &
+    { profiles list 2>/dev/null | awk '/profileIdentifier/ {print "profile: " $NF}'
+      kmutil showloaded --list-only 2>/dev/null | awk '$0 ~ /\(/ && !/com\.apple\./ {print "kernel extension: " $6}'
+      ls /Library/Security/SecurityAgentPlugins 2>/dev/null | sed 's/^/login plugin: /'
+      ls /etc/sudoers.d 2>/dev/null | sed 's/^/sudo rule file: /'
+      [ -s "$HOME/.ssh/authorized_keys" ] && awk 'NF && !/^#/ {print "ssh login key: " $NF}' "$HOME/.ssh/authorized_keys"
+      grep -vE '^[[:space:]]*(#|$)' /etc/hosts | awk '{$1 = $1; print "hosts entry: " $0}'
+      crontab -l 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | sed 's/^/cron job: /'; } >"$d/4" &
+    { security dump-trust-settings 2>/dev/null; security dump-trust-settings -d 2>/dev/null; } | sed -n 's/^Cert [0-9]*: /trusted certificate: /p' >"$d/5" &
+    { scutil --proxy | awk '/Enable : 1/ {print "proxy on: " $1}'
+      scutil --dns | awk '/nameserver\[/ {print "dns server: " $3}' | sort -u
+      net_info; m=$(gateway_mac); echo "router: ${m:-unknown}"; } >"$d/6" 2>/dev/null &
+    for f in zshrc zprofile zshenv bash_profile bashrc profile; do
+        [ -f "$HOME/.$f" ] && echo "shell file: .$f $(shasum -a 256 <"$HOME/.$f" | cut -c1-12)"; done >"$d/7"
+    wait
+    sort -u "$d"/[1-7]
+}
+
+settings() {   # "OK|LOOK<TAB>text"
+    local fw=/usr/libexec/ApplicationFirewall/socketfilterfw
+    t() { if [ "$1" = 0 ]; then printf 'OK\t%s\n' "$2"; else printf 'LOOK\t%s\n' "$3"; fi; }
+    csrutil status | grep -q "enabled\.";                      t $? "System Integrity Protection is on" "System Integrity Protection is OFF"
+    spctl --status 2>&1 | grep -q "assessments enabled";        t $? "Gatekeeper is on" "Gatekeeper is OFF"
+    fdesetup status | grep -q "FileVault is On";                t $? "FileVault is on" "FileVault is OFF"
+    $fw --getglobalstate | grep -qE "State = [12]";             t $? "Firewall is on" "Firewall is OFF"
+    ! nc -z -G 1 127.0.0.1 22 2>/dev/null;                      t $? "Remote Login (SSH) is off" "Remote Login (SSH) is ON"
+    ! nc -z -G 1 127.0.0.1 5900 2>/dev/null;                    t $? "Screen Sharing is off" "Screen Sharing is ON"
+    [ "$(defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates 2>/dev/null)" = 1 ]
+                                                                t $? "macOS updates install automatically" "Automatic macOS updates are off"
+    tmutil destinationinfo 2>/dev/null | grep -q "^Name";       t $? "Time Machine has a backup disk" "No Time Machine backup is set up"
+    ! find "$HOME" -maxdepth 1 -iname "*accesskeys*.csv" 2>/dev/null | grep -q .
+                                                                t $? "No access-key files in your home folder" "An access-key CSV is in your home folder"
+}
+
+cmd_baseline() {
+    mkdir -p "$DATA"; net_info
+    [ -f "$DATA/baseline" ] && cp "$DATA/baseline" "$DATA/baseline.previous"
+    state >"$DATA/baseline.tmp" && mv "$DATA/baseline.tmp" "$DATA/baseline"
+    list_devices | cut -f2,3 >>"$DATA/known_devices"; sort -u -o "$DATA/known_devices" "$DATA/known_devices"
+    gateway_mac >>"$DATA/known_networks"; sort -u -o "$DATA/known_networks" "$DATA/known_networks"
+    echo "Saved $(wc -l <"$DATA/baseline" | tr -d ' ') items and $(wc -l <"$DATA/known_devices" | tr -d ' ') known devices."
+    echo "Run it again after changes you made yourself."
+}
+
+cmd_check() {
+    local tmp="$TMP" look=0 changes
+    settings >"$tmp/settings" & state >"$tmp/state" & wait
+    echo "Settings"; awk -F'\t' '{printf "  %-5s %s\n", $1, $2}' "$tmp/settings"
+    grep -q ^LOOK "$tmp/settings" && look=1
+    echo; echo "Changes since your baseline"
+    if [ ! -f "$DATA/baseline" ]; then echo "  No baseline yet: run ./netcheck baseline"
+    else
+        changes=$( { comm -13 "$DATA/baseline" "$tmp/state" | sed 's/^/  added    /'; comm -23 "$DATA/baseline" "$tmp/state" | sed 's/^/  removed  /'; } )
+        if [ -n "$changes" ]; then echo "$changes"; look=1
+            echo; echo "  Updates, new apps and changing Wi-Fi all cause changes. If you recognise them, run ./netcheck baseline."
+        else echo "  None (baseline from $(date -r "$DATA/baseline" '+%d %b %Y %H:%M'))"; fi
+    fi
+    return $look
+}
+
+# ---- settings you can change ---------------------------------------------------
+
+cmd_bonjour() {
+    case "${1:-status}" in
+        status) if { sudo pfctl -sr; sudo pfctl -a "$ANCHOR" -sr; } 2>/dev/null | grep -E '5353|mdns'; then echo "Bonjour is BLOCKED."; else echo "Bonjour is not blocked."; fi ;;
+        block)  echo "This stops AirDrop, AirPlay and finding printers until you unblock it or restart."
+                echo "block drop quick proto udp from any to any port 5353" | sudo pfctl -a "$ANCHOR" -f - 2>/dev/null || die "the rule was rejected."
+                sudo pfctl -e 2>/dev/null; echo "Blocked. Undo: ./netcheck bonjour unblock" ;;
+        unblock) sudo pfctl -a "$ANCHOR" -F rules 2>/dev/null
+                # Also clears the rule left by the old stop_mdns.sh
+                sudo pfctl -f /etc/pf.conf 2>/dev/null || die "could not restore the default rules."
+                echo "Bonjour is allowed." ;;
+        *) die "use: bonjour status|block|unblock" ;;
+    esac
+}
+
+cmd_sharing() {
+    local s off; off=$(launchctl print-disabled system)
+    case "${1:-status}" in
+        status) for s in $SERVICES; do printf '%-28s %s\n' "$s" "$(grep -q "\"$s\" => disabled" <<<"$off" && echo off || echo allowed)"; done ;;
+        disable) echo "This turns off PRINTING and Windows file sharing until you enable them again."
+                for s in $SERVICES; do sudo launchctl disable "system/$s" || die "could not disable $s"; sudo launchctl bootout "system/$s" 2>/dev/null; done
+                echo "Off. Undo: ./netcheck sharing enable" ;;
+        enable) for s in $SERVICES; do sudo launchctl enable "system/$s" || die "could not enable $s"; done
+                echo "Allowed again. Restart the Mac to finish." ;;
+        *) die "use: sharing status|disable|enable" ;;
+    esac
+}
+
+[ "$EUID" -ne 0 ] || die "run this without sudo; it asks for your password when needed."
+cmd="${1:-help}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+    check|baseline|devices|scan|services|ports|startup|audio|capture|bonjour|sharing) "cmd_$cmd" "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

@@ -14,3 +14,14 @@ data/*
 
 pkg/
 src/
+
+# Local results and old scan output
+data/
+*.pcap
+scan_report_*.txt
+hybrid_scan_*.txt
+coordinator_scan_*.txt
+investigation_report_*.txt
+network_profiling_report_*.md
+capture_*_report.md
+nmap_raw_*.txt
