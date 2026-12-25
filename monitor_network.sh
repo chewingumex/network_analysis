@@ -10,12 +10,14 @@
 # Prerequisites: tshark (installed with Wireshark) and necessary permissions (sudo/root).
 #
 # Usage:
-# 1. To start capturing: sudo ./network_monitor.sh
-# 2. To decode the latest captured file: ./network_monitor.sh decode
-# 3. To analyze the latest decoded log: ./network_monitor.sh analyze
+# 1. To capture on the active interface: sudo ./monitor_network.sh
+# 2. To capture on every interface: sudo ./monitor_network.sh all
+# 3. To decode the latest captured file: ./monitor_network.sh decode
+# 4. To analyze the latest decoded log: ./monitor_network.sh analyze
 #
-# NOTE: The script dynamically discovers all interfaces using 'ifconfig' and 
-# then validates them against the list provided by tshark -D to ensure stability. 
+# NOTE: By default only the interface carrying the default route is captured.
+# With 'all' (or if there is no default route), interfaces are discovered using
+# 'ifconfig'. Either way they are validated against the list from tshark -D.
 
 # --- CONFIGURATION ---
 # Define the output file for the raw packet capture.
@@ -29,7 +31,16 @@ OUTPUT_PCAP="capture_${TIMESTAMP}.pcap"
 # 4. Translate newlines to commas (for shell array reading).
 # 5. Remove the trailing comma.
 DYNAMIC_INTERFACES=$(ifconfig 2>/dev/null | grep -E '^[a-zA-Z0-9]+:' | cut -d ':' -f 1 | tr '\n' ',' | sed 's/,$//')
-CAPTURE_INTERFACES="${DYNAMIC_INTERFACES}"
+
+# The interface carrying the default route (e.g. "en0", or "utunX" on a full-tunnel VPN).
+ACTIVE_INTERFACE=$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}')
+
+if [ "$1" == "all" ]; then
+    CAPTURE_INTERFACES="${DYNAMIC_INTERFACES}"
+else
+    # Fall back to all interfaces when there is no default route.
+    CAPTURE_INTERFACES="${ACTIVE_INTERFACE:-$DYNAMIC_INTERFACES}"
+fi
 
 # --- UTILITY FUNCTIONS ---
 
@@ -176,7 +187,7 @@ analyze_log() {
 
     if [ ! -f "$input_log" ]; then
         echo "Error: Decoded log file '$input_log' not found."
-        echo "Please run './network_monitor.sh decode' first."
+        echo "Please run './monitor_network.sh decode' first."
         return 1
     fi
     
@@ -334,11 +345,12 @@ elif [ "$1" == "analyze" ]; then
 
 elif [ "$1" == "help" ]; then
     echo "Usage: "
-    echo "  sudo ./network_monitor.sh          - Starts network capture on all available interfaces."
-    echo "  ./network_monitor.sh decode        - Decodes the newest .pcap file in the directory."
-    echo "  ./network_monitor.sh decode <file> - Decodes a specific .pcap file."
-    echo "  ./network_monitor.sh analyze       - Analyzes the newest decoded log file and generates a report."
-    echo "  ./network_monitor.sh analyze <file> - Analyzes a specific decoded log file."
+    echo "  sudo ./monitor_network.sh          - Starts network capture on the active (default route) interface."
+    echo "  sudo ./monitor_network.sh all      - Starts network capture on all available interfaces."
+    echo "  ./monitor_network.sh decode        - Decodes the newest .pcap file in the directory."
+    echo "  ./monitor_network.sh decode <file> - Decodes a specific .pcap file."
+    echo "  ./monitor_network.sh analyze       - Analyzes the newest decoded log file and generates a report."
+    echo "  ./monitor_network.sh analyze <file> - Analyzes a specific decoded log file."
     
 else
     # Default Action: Start the capture
@@ -358,7 +370,7 @@ else
                 analyze_log "$LOG_FILE"
             fi
         else
-            echo "Decoding skipped. Run './network_monitor.sh decode $OUTPUT_PCAP' later to decode the file."
+            echo "Decoding skipped. Run './monitor_network.sh decode $OUTPUT_PCAP' later to decode the file."
         fi
     fi
 fi
