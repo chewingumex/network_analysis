@@ -1,0 +1,24 @@
+{
+  "allowNonWorkspaceAccess": true,
+  "model": "Gemini 3.1 Pro (High)",
+  "permissions": {
+    "allow": [
+      "command(python3 -m fraud_multitower.test_train)",
+      "command(python3 -m fraud_multitower.run --smoke --epochs 2 --steps-per-epoch 100)",
+      "command(python3 -m fraud_multitower.run --task credit_default --viz)"
+    ]
+  },
+  "trustedWorkspaces": [
+    "/Users/jondoff/Documents/elements_of_us_master/code",
+    "/Users/jondoff/Documents/elements_of_us_master",
+    "/Users/jondoff/Documents/mmm",
+    "/Users/jondoff/Documents/bits_of_code",
+    "/Users/jondoff/Documents/semantic_risk_classifier",
+    "/Users/jondoff/Documents/semantic_risk_classifier/code",
+    "/Users/jondoff/Documents/successful_experiment",
+    "/Users/jondoff/Documents/capco",
+    "/Users/jondoff",
+    "/Users/jondoff/Downloads",
+    "/Users/jondoff/Documents/sound_scan"
+  ]
+}

@@ -1,0 +1,15 @@
+#!/bin/sh
+if [ -n "$COMMAND_LINE_INSTALL" ] && [ "$COMMAND_LINE_INSTALL" != 0 ]; then
+    echo "Command line not interactive installation - don't restart coreaudiod"
+    exit 0
+fi
+macos_version=$(sw_vers -productVersion | cut -d. -f1,2)
+if [[ $(echo "$macos_version < 14.4" | bc -l) -eq 1 ]]; then
+	launchctl kickstart -kp system/com.apple.audio.coreaudiod || killall coreaudiod
+else
+	if [[ $(echo "$macos_version >= 14.6" | bc -l) -eq 1 ]]; then
+		killall coreaudiod
+	else
+		killall coreaudiod;sleep 5;killall coreaudiod
+	fi
+fi

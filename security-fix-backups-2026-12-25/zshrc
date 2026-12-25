@@ -1,0 +1,20 @@
+export PATH="$PATH:/Users/jondoff/.local/bin"
+alias 'python=python3.9'
+export LANG=en_US.UTF-8
+export LC_ALL=en_US.UTF-8
+
+
+# Added by Antigravity CLI installer
+export PATH="/Users/jondoff/.local/bin:$PATH"
+
+# Elements of Us survey app — Fargate on/off (cost switch)
+alias app_on='aws ecs update-service --cluster eou-cluster --service eou-survey-app-svc --desired-count 1 --region us-east-2 --profile eou-deploy >/dev/null && echo "survey app: ON (desired=1) — http://eou-alb-206541298.us-east-2.elb.amazonaws.com"'
+alias app_off='aws ecs update-service --cluster eou-cluster --service eou-survey-app-svc --desired-count 0 --region us-east-2 --profile eou-deploy >/dev/null && echo "survey app: OFF (desired=0)"'
+
+# opencode
+export PATH=/Users/jondoff/.opencode/bin:$PATH
+# The following lines have been added by Docker Desktop to enable Docker CLI completions.
+fpath=(/Users/jondoff/.docker/completions $fpath)
+autoload -Uz compinit
+(( ${+_comps[docker]} )) || compinit
+# End of Docker CLI completions
